@@ -337,7 +337,7 @@ def _domain_relevance_score(text: str) -> int:
     return score
 
 
-def _representative_quotes(segment: list, limit: int = 3) -> list:
+def _representative_quotes(segment: list, limit: int = 3, max_chars: int = 60) -> list:
     candidates = []
     seen = set()
     for m in segment:
@@ -358,14 +358,94 @@ def _representative_quotes(segment: list, limit: int = 3) -> list:
         if sender in used_senders and len(quotes) >= 1:
             continue
         used_senders.add(sender)
-        quotes.append(f"- {sender}: {text[:60]}")
+        quotes.append(f"- {sender}: {text[:max_chars]}")
         if len(quotes) >= limit:
             break
     return quotes
 
 
-def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0, is_group: bool = True, date_range=None) -> dict:
+ANALYSIS_THRESHOLDS = {"standard": 60, "deep": 25, "full": 0}
+_CONTEXT_SECRET = re.compile(
+    r"(?i)((?:验证码|密码|口令|secret|password|passcode|access[_-]?token|api[_-]?key)"
+    r"\s*(?:[:：=]|是)\s*)[^\s，。；,;]+"
+)
+_CONTEXT_LINK_SECRET = re.compile(r"(?i)([?&](?:token|key|secret|signature|auth|code|password)\s*=)[^&\s]+")
+
+def redact_context(text):
+    # Limit known secret-like values without treating arbitrary topic text as instructions.
+    text = _CONTEXT_SECRET.sub(r"\1[已隐去]", text)
+    return _CONTEXT_LINK_SECRET.sub(r"\1[已隐去]", text)
+
+def keep_segment(count, relevance, chatter, is_group, threshold):
+    if threshold == 0:
+        return True
+    if count < (2 if threshold <= 40 else (4 if threshold <= 60 else 6)):
+        return False
+    if not is_group or threshold <= 25:
+        return True
+    if relevance <= 0 and count < round(35 * threshold / 60):
+        return False
+    max_chatter = min(.85, .35 + (60-threshold)*.006)
+    return not (chatter > count * max_chatter and relevance < 2)
+
+def expanded_context(source, messages, mode, threshold, truncated):
+    source["analysis_mode"] = mode
+    source["noise_threshold"] = threshold
+    for segment in source.get("top_segments", []):
+        segment["title"]=redact_context(segment["title"])
+        segment["quotes"]=[redact_context(q) for q in segment.get("quotes", [])]
+    for key in ("tips","resources"):
+        source[key]=[redact_context(v) for v in source.get(key, [])]
+    if mode == "full":
+        # Keep one chronological transcript, not duplicated snippets and transcripts.
+        body = source["context_text"].split("【高信息话题】",1)[0].rstrip()
+        ordered = sorted(messages, key=lambda m: m.get("timestamp") or 0)
+        source["context_text"] = body + "\n\n【按时间排列的已读取消息】\n" + redact_context(format_messages_text(ordered))
+    if truncated:
+        source["context_text"] += "\n\n【覆盖提示】达到读取上限，本次只是样本，不得视为整个区间都已经分析。"
+    metrics=source["metrics"]
+    raw=metrics.get("raw_chars",0)
+    n=len(source["context_text"])
+    saved=max(raw-n,0)
+    metrics.update(compressed_chars=n,chars_saved=saved,
+                   estimated_tokens_saved=round(saved/1.1),
+                   compression_ratio=round(100*n/raw,1) if raw else 0,
+                   analysis_message_count=len(messages) if mode=="full" else None)
+    return source
+
+def group_speaker_ranking(messages):
+    """Rank real sender identities; keep me outside the top ten as a separate row."""
+    users={}
+    for i,m in enumerate(messages):
+        name=(m.get("sender") or "").strip()
+        if not name or m.get("sender_type") not in ("member","self"):
+            continue
+        uid=(m.get("sender_username") or "").strip()
+        me=m.get("sender_type")=="self"
+        key=("self","") if me else ("id",uid) if uid else ("name",name)
+        moment=(m.get("timestamp") if m.get("timestamp") is not None else float("inf"), i)
+        item=users.setdefault(key,{"name":"我" if me else name,"avatar_name":name,
+                                  "avatar_username":uid,"sender_type":m["sender_type"],
+                                  "count":0,"first":moment,"last":moment})
+        item["count"]+=1
+        item["first"]=min(item["first"],moment)
+        if moment>=item["last"]:
+            item.update(name="我" if me else name,avatar_name=name,last=moment)
+        if uid and not item["avatar_username"]:
+            item["avatar_username"]=uid
+    ranked=sorted(users.values(),key=lambda x:(-x["count"],x["first"]))
+    for n,it in enumerate(ranked,1):
+        it["rank"]=n
+        it.pop("first")
+        it.pop("last")
+    self_outside=next((it for it in ranked[10:] if it["sender_type"]=="self"),None)
+    return {"group_speaker_ranking":ranked[:10],"self_rank_outside_top":self_outside}
+
+
+def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0, is_group: bool = True, date_range=None, noise_threshold: int = 60) -> dict:
     clean = _clean_text_messages(msgs)
+    if noise_threshold <= 25:
+        clean = [m for m in msgs if str(m.get("type", "")) == "1" and (m.get("text") or "").strip()] or clean
     type_counts = {}
     hour_counts = {f"{h:02d}": 0 for h in range(24)}
     sender_counts = {}
@@ -385,8 +465,6 @@ def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0
 
     segments = []
     for seg in _segment_messages(clean):
-        if len(seg) < 4:
-            continue
         participants = sorted({m.get("sender") or "未知" for m in seg if m.get("sender")})
         keywords = _topic_keywords(seg, top_n=3)
         starter = next((m.get("text", "") for m in seg if len((m.get("text") or "").strip()) >= 10), "")
@@ -396,9 +474,7 @@ def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0
         relevance = _domain_relevance_score(segment_text + " " + title + " " + " ".join(keywords))
         chatter = sum(1 for m in seg if any(k in (m.get("text") or "") for k in ["哈哈", "笑死", "牛逼", "卧槽", "爽", "表情", "旺柴", "捂脸"]))
         score = len(seg) + len(participants) * 2 + resources * 3 + relevance * 10 - chatter
-        if is_group and relevance <= 0 and len(seg) < 35:
-            continue
-        if is_group and chatter > len(seg) * 0.35 and relevance < 2:
+        if not keep_segment(len(seg),relevance,chatter,is_group,noise_threshold):
             continue
         if not is_group:
             # 私聊的价值常在见面、行程、时间、请求与承诺，不应套用技术群关键词过滤。
@@ -411,13 +487,14 @@ def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0
             "count": len(seg),
             "participants": participants[:5],
             "keywords": keywords,
-            "quotes": _representative_quotes(seg, limit=3),
+            "quotes": _representative_quotes(seg, limit=6 if noise_threshold < 60 else 3,max_chars=140 if noise_threshold < 60 else 60),
             "score": score,
             "relevance": relevance,
         })
 
     segments.sort(key=lambda x: (x["relevance"], x["score"]), reverse=True)
-    top_segments = segments[:5]
+    max_segments = 5 if noise_threshold >= 60 else 5 + round((60-noise_threshold)/4)
+    top_segments = segments[:max_segments]
 
     tips = []
     for m in clean:
@@ -459,7 +536,7 @@ def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0
     if resources:
         context_lines.extend(["", "【链接/资源】", *[f"- {r}" for r in resources]])
 
-    context_text = "\n".join(context_lines)
+    context_text = redact_context("\n".join(context_lines))
     compressed_chars = len(context_text)
     text_count = sum(1 for m in msgs if str(m.get("type", "")) == "1")
     chars_saved = max(raw_message_chars - compressed_chars, 0)
@@ -498,6 +575,7 @@ def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0
         visible_speakers = visible_speakers[:7] + [self_entry]
 
     return {
+        **(group_speaker_ranking(msgs) if is_group else {}),
         "type_counts": type_counts,
         "hot_words": _extract_hot_words(msgs, top_n=6),
         "top_segments": top_segments,
@@ -532,10 +610,7 @@ def build_compressed_context(msgs: list, stats: dict, raw_message_chars: int = 0
 
 def fill_template(template: str, variables: dict) -> str:
     """Replace {{VAR}} placeholders with values."""
-    result = template
-    for key, val in variables.items():
-        result = result.replace("{{" + key + "}}", str(val))
-    return result
+    return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: str(variables[m[1]]) if m[1] in variables else m[0], template)
 
 
 # ── 图片生成 ──
@@ -584,6 +659,8 @@ def main():
     parser.add_argument("--preset", choices=PRESETS, default="auto", help="报告周期预设")
     parser.add_argument("--chart", choices=CHARTS, default="auto", help="活动图覆盖")
     parser.add_argument("--day-start", default="04:00", help="每日边界，默认 04:00")
+    parser.add_argument("--analysis", choices=ANALYSIS_THRESHOLDS, default="standard", help="standard=简洁 / deep=扩展 / full=逐条")
+    parser.add_argument("--noise-threshold", type=int, help="0–100；越低保留越多，默认随分析档")
     parser.add_argument("--max-messages", type=int, default=None, help="最大读取消息数，默认 10000")
     parser.add_argument("--type", choices=["group", "contact", "auto"], default="auto",
                         help="强制指定类型（auto 自动检测）")
@@ -591,6 +668,13 @@ def main():
     parser.add_argument("--list", action="store_true", help="列出所有已注册 prompt")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式（供调用方解析）")
     args = parser.parse_args()
+    threshold = ANALYSIS_THRESHOLDS[args.analysis] if args.noise_threshold is None else args.noise_threshold
+    if not 0 <= threshold <= 100:
+        parser.error("--noise-threshold 须为 0 至 100")
+    if args.analysis == "full" and threshold != 0:
+        parser.error("全文分析只接受 0 阈值；需要筛选时请选择 standard 或 deep")
+    if args.max_messages is not None and args.max_messages <= 0:
+        parser.error("--max-messages 必须大于 0")
 
     registry = load_registry()
     defaults = registry.get("defaults", {})
@@ -673,7 +757,7 @@ def main():
     raw_message_chars = len(raw_message_text)
 
     if not messages:
-        print(f"⚠️ {display_name} {date_range.label}内没有消息")
+        print(f"⚠️ {display_name} {date_range.label}内没有消息",file=sys.stderr)
         # Still produce minimal output
         stats = {"total": 0, "peak_hour": "无", "sender_count": 0}
         compressed = {"context_text": "无有效消息", "top_segments": [], "tips": [], "resources": [], "hot_words": [], "activity": [], "activity_granularity": "hour", "activity_by_hour": [], "top_speakers": [], "metrics": {"message_count": 0, "sender_count": 0, "text_count": 0, "raw_chars": 0, "compressed_chars": 0, "chars_saved": 0, "estimated_tokens_saved": 0, "compression_ratio": 0}}
@@ -685,8 +769,10 @@ def main():
             raw_message_chars=raw_message_chars,
             is_group=is_group,
             date_range=date_range,
+            noise_threshold=threshold,
         )
 
+    expanded_context(compressed,messages,args.analysis,threshold,truncated)
     compressed.update(activity_payload(messages,date_range,args.chart,truncated))
 
     # ── 变量 ──
@@ -703,7 +789,8 @@ def main():
         "SENDER_COUNT": str(stats["sender_count"]),
         "HOURS": str(range_hours if range_hours is not None else 0),
         "WINDOW_DESC": window_desc,
-        "MESSAGES": raw_message_text,
+        "MESSAGES": redact_context(raw_message_text) if args.analysis == "full" else compressed["context_text"],
+        "ANALYSIS_MODE": {"standard":"精简或按指定阈值筛选","deep":"扩展上下文","full":"按时间顺序保留本次读到的消息"}[args.analysis],
         "COMPRESSED_CONTEXT": compressed["context_text"],
     }
 

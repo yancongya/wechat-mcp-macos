@@ -34,6 +34,8 @@ except ImportError:
 BASE_W = 780
 BASE_PAD = 40
 BASE_CONTENT_W = BASE_W - 2 * BASE_PAD - 24
+REPOSITORY_URL = "https://github.com/yancongya/wechat-mcp-macos"
+REPOSITORY_QR = Path(__file__).resolve().parent / "assets" / "wechat-mcp-repository-qr.png"
 
 # 纸张纹理风格颜色
 BG_PAPER = (245, 240, 232)        # 米黄色纸张背景
@@ -314,12 +316,31 @@ def calc_summary_height(summary_items, f_summary, content_w, s):
     return h
 
 
+def heat_color(count, peak):
+    if count == 0:
+        return (232, 234, 226)
+    t = (count / max(1, peak)) ** .46
+    palette = [(218,235,224),(150,196,180),(84,154,143),(23,102,108)]
+    pos = min(3,max(0,t*3))
+    left=int(pos)
+    right=min(3,left+1)
+    return tuple(round(a+(b-a)*(pos-left)) for a,b in zip(palette[left],palette[right]))
+
+
+def month_week_breaks(activity):
+    if len(activity) <= 14:
+        return set()
+    from datetime import date
+    return {i for i,item in enumerate(activity) if i and item.get("date")
+            and date.fromisoformat(item["date"]).weekday()==0}
+
+
 def activity_ribbon(width, height, counts, scale):
     """Smoothly shade between date centers; fade both edges instead of drawing cells."""
     ribbon = Image.new("RGBA", (width, height))
     if not counts or width < 1 or height < 1:
         return ribbon
-    low, high = (220, 194, 163), (112, 45, 30)
+    low, high = (221, 232, 223), (32, 109, 111)
     peak = max(counts) or 1
     stops = [(n / peak) ** .65 for n in counts]
     def smooth(t):
@@ -340,6 +361,56 @@ def activity_ribbon(width, height, counts, scale):
     return ribbon
 
 
+def draw_speaker_ranking(img, draw, cy, W, PAD, s, report_meta, speakers, avatars_enabled, db_dir, keys, name_map):
+    title=get_font(int(16*s)); body=get_font(int(13*s)); small=get_font(int(11*s))
+    ink=C_TITLE; quiet=C_META
+    draw.text((PAD,cy),"活跃群友 · 前十",fill=ink,font=title)
+    cy+=int(23*s)
+    draw.text((PAD,cy),"按消息数降序 · 同条数按先发言顺序",fill=quiet,font=small)
+    cy+=int(22*s)
+    palette=[((248,229,191),(150,85,25)),((233,235,237),(76,86,99)),((246,228,217),(143,77,51))]
+    medals=("冠军","亚军","季军")
+    def fitted(t,maxw,font):
+        t=" ".join(str(t).split())
+        if font.getlength(t)<=maxw:
+            return t
+        while t and font.getlength(t+"…")>maxw:
+            t=t[:-1]
+        return t+"…"
+    def portrait(sp,x,y,size,color):
+        key=sp.get("avatar_username") or sp.get("avatar_name") or sp["name"]
+        avatar=load_avatar(key,db_dir,keys,size,name_map) if avatars_enabled else None
+        if avatar:
+            img.paste(avatar,(x,y),avatar)
+        else:
+            draw_avatar_placeholder(draw,x,y,size,sp["name"],color)
+    top=speakers[:3]; gap=int(9*s); span=W-2*PAD
+    cw=(span-gap*(len(top)-1))//max(1,len(top))
+    for i,sp in enumerate(top):
+        x=PAD+i*(cw+gap); fill,color=palette[i]
+        draw.rounded_rectangle((x,cy,x+cw,cy+int(82*s)),radius=int(10*s),fill=fill)
+        draw.text((x+int(12*s),cy+int(10*s)),f"0{i+1}  {medals[i]}",fill=color,font=small)
+        size=int(28*s); portrait(sp,x+int(12*s),cy+int(34*s),size,color)
+        tx=x+int(48*s)
+        draw.text((tx,cy+int(32*s)),fitted(sp["name"],cw-int(59*s),body),fill=ink,font=body)
+        draw.text((tx,cy+int(55*s)),f"{sp['count']} 条",fill=color,font=small)
+    cy+=int(93*s)
+    for sp in speakers[3:]:
+        if sp["rank"]%2==0:
+            draw.rounded_rectangle((PAD,cy,W-PAD,cy+int(27*s)),radius=int(5*s),fill=C_QUOTE_BG)
+        draw.text((PAD+int(10*s),cy+int(7*s)),f"{sp['rank']:02d}",fill=quiet,font=small)
+        portrait(sp,PAD+int(38*s),cy+int(4*s),int(19*s),ACCENT[1])
+        draw.text((PAD+int(65*s),cy+int(5*s)),fitted(sp["name"],span-int(155*s),body),fill=ink,font=body)
+        count=f"{sp['count']} 条"
+        draw.text((W-PAD-int(11*s)-body.getlength(count),cy+int(5*s)),count,fill=ink,font=body)
+        cy+=int(29*s)
+    own=report_meta.get("self_rank_outside_top")
+    if own:
+        draw.text((PAD+int(10*s),cy+int(4*s)),f"我 · 第 {own['rank']} 名 · {own['count']} 条（前十之外）",fill=quiet,font=small)
+        cy+=int(22*s)
+    return cy+int(10*s)
+
+
 def calc_dashboard_height(report_meta, activity, top_speakers, keyword_tags, s):
     if not (activity or top_speakers or keyword_tags):
         return 0
@@ -348,13 +419,18 @@ def calc_dashboard_height(report_meta, activity, top_speakers, keyword_tags, s):
     rows = len(heatmap["rows"]) if heatmap else 0
     row_height = 14 if rows > 14 else 18
     h = int((110 + row_height*rows if heatmap else 86) * s)
+    if heatmap:
+        h += int(4*s)*len(month_week_breaks(activity))
     if chart in ("dashboard","line") and report_meta.get("activity_granularity") == "day":
         h += int((155 if heatmap else 32)*s)
     if report_meta.get("activity_truncated"):
         h += int(18 * s)
     if top_speakers:
-        rows = (len(top_speakers) + 2) // 3
-        h += rows * int(44 * s)
+        if report_meta.get("speaker_display") == "group_rank":
+            h += int((150+29*max(0,len(top_speakers)-3)+(22 if report_meta.get("self_rank_outside_top") else 0))*s)
+        else:
+            rows = (len(top_speakers) + 2) // 3
+            h += rows * int(44 * s)
     if keyword_tags:
         rows = (len(keyword_tags) + 3) // 4
         h += rows * int(24 * s)
@@ -378,7 +454,7 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
     default_pad = PAD
     if combined:
         row_h_units = 14 if len(heatmap["rows"]) > 14 else 18
-        panel_bottom = cy + int((246 + row_h_units * len(heatmap["rows"]))*s)
+        panel_bottom = cy + int((246 + row_h_units * len(heatmap["rows"]) + 4*len(month_week_breaks(activity)))*s)
         draw.rounded_rectangle((PAD,cy,W-PAD,panel_bottom),radius=int(12*s),fill=(250,245,236),outline=C_DIV,width=max(1,s))
         PAD += int(16*s)
         cy += int(12*s)
@@ -445,42 +521,63 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
         cy += chart_h + int((12 if combined else (35 if day_strip else 14)) * s)
 
     if heatmap:
-        draw.text((PAD, cy), "群聊热力图｜日期 × 小时" if report_meta.get("is_group",True) else "对话热力图｜日期 × 小时", fill=C_TITLE, font=f_sec)
-        cy += int(23*s)
+        draw.text((PAD,cy),"分时活跃",fill=C_TITLE,font=f_sec)
+        peak=max((n for row in heatmap["rows"] for n in row if n is not None),default=0)
+        color_hi=heat_color(peak,peak)
+        winner=next(((di,hr) for di,row in enumerate(heatmap["rows"])
+                     for hr,n in enumerate(row) if n and n==peak),None)
+        if winner:
+            di,hr=winner
+            label=f"峰值  {heatmap['days'][di]} · {heatmap['hours'][hr]}  /  {peak} 条"
+            draw.text((W-PAD-f_meta.getlength(label),cy+int(3*s)),label,fill=color_hi,font=f_meta)
+        cy+=int(23*s)
         boundary=report_meta.get("activity_day_start","04:00")
-        draw.text((PAD,cy), f"每格为 1 小时的消息数，从 {boundary} 起算；空白为区间外，右侧为当天合计", fill=C_META,font=f_meta)
-        cy += int(22*s)
-        left=PAD+int(54*s)
-        unit=(W-2*PAD-int(101*s))/24
+        note=f"{boundary} 起算 · 每格 1 小时"
+        if any(n is None for row in heatmap["rows"] for n in row):
+            note+=" · 空白为区间外"
+        draw.text((PAD,cy),note,fill=C_META,font=f_meta)
+        cy+=int(20*s)
+        left=PAD+int(52*s); unit=(W-2*PAD-int(105*s))/24
         row_h=int((14 if len(heatmap["rows"])>14 else 18)*s)
-        palette=[(238,230,219),(232,202,160),(215,157,99),(188,107,60),(151,72,43),(107,43,29)]
-        thresholds=[1,5,15,40,80]
-        hi=max((n for row in heatmap["rows"] for n in row if n is not None),default=0)
+        week_breaks=month_week_breaks(activity)
+        right_grid=round(left+24*unit)
         for k,label in enumerate(heatmap["hours"]):
-            if k%3==0 or k==23:
-                draw.text((left+unit*(k+.5)-f_small.getbbox(label)[2]/2,cy),label,fill=C_META,font=f_small)
-        draw.text((W-PAD-int(35*s),cy),"合计",fill=C_META,font=f_small)
-        cy += int(16*s)
+            if k%4==0 or k==23:
+                x=left+unit*(k+.5)
+                draw.text((x-f_small.getlength(label)/2,cy),label,fill=C_META,font=f_small)
+        total_label="日合计"
+        draw.text((W-PAD-f_small.getlength(total_label),cy),total_label,fill=C_META,font=f_small)
+        cy+=int(16*s)
+        y=cy
         for di,(day,row,total) in enumerate(zip(heatmap["days"],heatmap["rows"],heatmap["totals"])):
-            y=cy+di*row_h
-            draw.text((PAD+int(2*s),y+int(2*s)),day,fill=C_META,font=f_meta)
+            if di in week_breaks:
+                yy=y+int(1*s)
+                draw.line((left,yy,right_grid,yy),fill=(205,210,199),width=max(1,s))
+                y+=int(4*s)
+            draw.text((PAD+int(1*s),y+int(1*s)),day,fill=C_META,font=f_small)
             for k,n in enumerate(row):
                 if n is None:
                     continue
-                a=left+k*unit; color=palette[sum(n>=v for v in thresholds)]
-                draw.rounded_rectangle((round(a),y,round(a+unit)-int(2*s),y+row_h-int(3*s)),radius=int(2*s),fill=color)
-                if n==hi and n:
-                    lab=str(n); ink=(255,255,255) if n>=15 else C_TITLE
-                    if f_small.getbbox(lab)[2] < unit-int(2*s):
-                        draw.text((a+(unit-f_small.getbbox(lab)[2])/2,y+int(1*s)),lab,fill=ink,font=f_small)
-            draw.text((W-PAD-int(35*s),y+int(2*s)),str(total),fill=C_TITLE,font=f_meta)
-        cy += len(heatmap["rows"])*row_h+int(10*s)
-        x=PAD
-        for k,label in enumerate(("0","1–4","5–14","15–39","40–79","80+")):
-            draw.rounded_rectangle((x,cy,x+int(11*s),cy+int(11*s)),radius=int(2*s),fill=palette[k])
-            draw.text((x+int(15*s),cy),label,fill=C_META,font=f_small)
-            x += int(42*s)+f_small.getbbox(label)[2]
-        cy += int(26*s)
+                # Thin seams keep local patterns readable without heavy cell outlines.
+                x0=round(left+k*unit); x1=round(left+(k+1)*unit)-max(1,s)
+                y1=y+row_h-max(1,s)
+                shape=(x0,y,x1,y1)
+                draw.rectangle(shape,fill=heat_color(n,peak))
+                if winner==(di,k):
+                    draw.rectangle(shape,outline=(25,68,72),width=max(1,s))
+                    draw.rectangle((x0+max(1,s),y+max(1,s),x1-max(1,s),y1-max(1,s)),outline=(240,248,239),width=max(1,s))
+            total_text=format(total,",")
+            draw.text((W-PAD-f_small.getlength(total_text),y+int(1*s)),total_text,fill=C_TITLE,font=f_small)
+            y+=row_h
+        cy=y+int(10*s)
+        legend_w=int(132*s)
+        draw.text((PAD,cy),"0",fill=C_META,font=f_small)
+        legend_x=PAD+int(16*s)
+        for lx in range(legend_w):
+            n=round(peak*lx/max(1,legend_w-1))
+            draw.line((legend_x+lx,cy+int(3*s),legend_x+lx,cy+int(9*s)),fill=heat_color(n,peak))
+        draw.text((legend_x+legend_w+int(7*s),cy),f"{peak} 条/小时",fill=C_META,font=f_small)
+        cy+=int(25*s)
     if combined:
         draw.text((PAD,cy), "本期日活跃度  ·  色深表示消息更多", fill=C_META,font=f_meta)
         strip_y=cy+int(15*s)
@@ -494,7 +591,9 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
         PAD=default_pad
         cy=panel_bottom+int(15*s)
 
-    if top_speakers:
+    if top_speakers and report_meta.get("speaker_display")=="group_rank":
+        cy=draw_speaker_ranking(img,draw,cy,W,PAD,s,report_meta,top_speakers,avatars_enabled,db_dir,keys,display_name_to_username)
+    elif top_speakers:
         participant_label = "🙋 活跃群友" if report_meta.get("is_group", True) else "🙋 对话参与者"
         draw.text((PAD, cy), participant_label, fill=C_TITLE, font=f_meta)
         cy += int(18 * s)
@@ -543,6 +642,27 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
     return cy
 
 
+def draw_repository_footer(img, draw, cy, W, PAD, s):
+    """Link to the public source repository, never to a particular report."""
+    left,right=PAD,W-PAD
+    height=int(118*s)
+    draw.rounded_rectangle((left,cy,right,cy+height),radius=int(11*s),fill=C_QUOTE_BG,outline=C_DIV,width=max(1,s))
+    x=left+int(20*s)
+    f_title=get_font(int(16*s)); f_body=get_font(int(12*s)); f_url=get_font(int(11*s))
+    draw.text((x,cy+int(17*s)),"WeChat Local · 烟囱鸭",fill=C_TITLE,font=f_title)
+    draw.text((x,cy+int(45*s)),"本地微信聊天总结 · 日报、周报、月报",fill=C_BODY,font=f_body)
+    draw.text((x,cy+int(66*s)),"扫码查看源码、安装与使用文档",fill=C_META,font=f_body)
+    draw.text((x,cy+int(89*s)),REPOSITORY_URL.removeprefix("https://"),fill=C_META,font=f_url)
+    if REPOSITORY_QR.is_file():
+        with Image.open(REPOSITORY_QR) as code:
+            scale=max(1,int(94*s)//code.width)
+            stamp=code.resize((code.width*scale,code.height*scale),Image.Resampling.NEAREST).convert("RGB")
+            img.paste(stamp,(right-int(15*s)-stamp.width,cy+(height-stamp.height)//2))
+    else:
+        draw.text((right-int(98*s),cy+int(51*s)),"仓库地址见左侧",fill=C_META,font=f_url)
+    return cy+height
+
+
 def render(data, output_path, scale=2, db_dir=None, keys=None):
     """scale: 缩放倍数，2=2x 高清"""
     import random
@@ -564,6 +684,8 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     header = data["header"]
     topics = data["topics"]
     report_meta = data.get("report_meta", {})
+    if data.get("self_rank_outside_top"):
+        report_meta={**report_meta,"self_rank_outside_top":data["self_rank_outside_top"]}
     activity = data.get("activity", [])
     top_speakers = data.get("top_speakers", [])
     keyword_tags = data.get("keyword_tags", [])
@@ -612,7 +734,7 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     
     for t in topics:
         H += calc_topic_height(t, f_body, f_quote, f_name, CONTENT_W, s, avatars_enabled)
-    H += int(50 * s)
+    H += int(170 * s)
     # 安全余量：2x，防止预计算偏差导致内容画出画布
     H = int(H * 2)
 
@@ -653,10 +775,15 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     cy += int(20 * s)
 
     if report_meta:
-        reduced_pct = round(100 - float(report_meta.get('compression_ratio', 0)), 1)
+        reduced_pct = max(0, round(100 - float(report_meta.get("compression_ratio", 0)), 1))
         raw_chars = report_meta.get('raw_chars', 0)
         compressed_chars = report_meta.get('compressed_chars', 0)
-        meta2 = f"原始文本 {raw_chars} 字 → 压缩 {compressed_chars} 字  ·  约减少 {reduced_pct}% 的 tokens"
+        if report_meta.get("analysis_mode") == "full":
+            meta2 = f"全文分析 · 已纳入 {report_meta.get('analysis_message_count',report_meta.get('message_count',0))} 条已读取消息"
+        else:
+            meta2 = f"原始文本 {raw_chars} 字 → 上下文 {compressed_chars} 字"
+            if raw_chars and reduced_pct:
+                meta2 += f"  ·  粗估减少 {reduced_pct}% 输入 tokens"
         bb2 = f_meta.getbbox(meta2)
         draw.text(((W - (bb2[2] - bb2[0])) // 2, cy), meta2, fill=C_BODY_LIGHT, font=f_meta)
         cy += int(18 * s)
@@ -784,15 +911,7 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     draw.line([(PAD + int(24 * s), cy), (W - PAD - int(24 * s), cy)], fill=C_DIV, width=s)
     cy += int(14 * s)
     
-    footer = "烟囱鸭 · 群聊日报自动生成"
-    bb = f_footer.getbbox(footer)
-    footer_w = bb[2] - bb[0]
-    
-    # 底部装饰
-    draw.rounded_rectangle([(W - footer_w - int(16 * s)) // 2, cy - int(4 * s), 
-                           (W + footer_w + int(16 * s)) // 2, cy + int(18 * s)], 
-                          radius=int(8 * s), fill=C_QUOTE_BG)
-    draw.text(((W - footer_w) // 2, cy), footer, fill=C_META, font=f_footer)
+    cy = draw_repository_footer(img, draw, cy, W, PAD, s)
 
     # 根据实际内容计算最终高度（基于底部装饰位置 + 留白）
     padding = int(20 * s)

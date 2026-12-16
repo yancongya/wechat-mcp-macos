@@ -102,6 +102,18 @@ def main():
     if top_speakers is None:
         fail("缺少 top_speakers，说明 enrich 数据不完整")
 
+    if report_meta.get("speaker_display") == "group_rank":
+        if not isinstance(top_speakers,list) or len(top_speakers)>10:
+            fail("群聊排行榜只允许前十")
+        for i,sp in enumerate(top_speakers,1):
+            if sp.get("rank")!=i or type(sp.get("count")) is not int or sp["count"]<=0:
+                fail("群聊排行榜名次或消息数无效")
+            if i>1 and top_speakers[i-2]["count"]<sp["count"]:
+                fail("群聊排行榜必须按消息数降序")
+        own=data.get("self_rank_outside_top")
+        if own and (own.get("sender_type")!="self" or own.get("rank",0)<=10):
+            fail("本人未上榜才允许显示榜外排名")
+
     keyword_tags = data.get("keyword_tags")
     if keyword_tags is None:
         fail("缺少 keyword_tags，说明 enrich 数据不完整")

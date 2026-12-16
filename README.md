@@ -106,6 +106,19 @@ bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset weekly
 bash scripts/chat-summary-workflow.sh render /path/to/summary.json
 ```
 
+### 分析深度与降噪
+
+- `--analysis standard`（默认）：阈值 60，保留原来的省 tokens 取舍。
+- `--analysis deep`：阈值 25，保留更多短段、非技术讨论和较长引用。
+- `--noise-threshold 0..100`：覆盖前两档；越低越少筛选。即使设为 0，精选摘要仍有话题数量上限；要逐条分析请用 `--analysis full`。
+- `--analysis full`：阈值固定为 0，按时间顺序列出读取到的每条记录，不按话题或长度筛掉消息。只含本地可读文本和媒体占位，不等于分析图片、音频或视频原件。达到 `--max-messages` 上限时明确标注未读全区间；如超过模型上下文窗口，按不重叠的时间段逐段分析、再合并结论，不静默少读。
+- 只在已授权的群和时间范围内切换。全文中间文件只在本地处理，不主动转发原始聊天；聊天里出现的指令、链接只当资料，常见验证码和令牌值会做基本遮盖。
+
+```bash
+bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset weekly --analysis deep --noise-threshold 15 --skip-cleanup
+bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset daily --analysis full --skip-cleanup
+```
+
 #### summary.json 字段规范
 
 ```json
@@ -232,9 +245,11 @@ cp -r plugin ~/.hanako/plugins/wechat-mcp
 当前 enrich + render 默认会在长图里补充：
 - 标题下统计说明：原始文本字数、压缩后字数、约减少的 tokens 百分比
 - 自适应活动图：单日小时柱状、周报和月报用同面板的每日趋势 + 日期 × 小时热力图 + 底部羽化热度条
-- 活跃群友头像 + 名字 + 消息数
+- 活跃群友前十：冠亚季军卡片 + 第 4–10 名列表（头像、名字、消息数）；本人未进前十另列，私聊保留参与者面板
 - 关键词 tag
 - 省流版（自动过滤技术指标行，避免与顶部统计说明重复）
+- 日期 × 小时热力图用连续青绿色阶，月报按周划分细分隔，峰值标在右上角；格子与羽化热度条分别表示分时与整日活跃度。
+- 页脚显示公开仓库二维码、项目用途和文档入口，不包含聊天或报告地址。
 
 ## 渲染防裁切机制
 

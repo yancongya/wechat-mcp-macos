@@ -18,6 +18,8 @@ usage() {
   --day-start HH:MM（默认 04:00）
   --preset auto|daily|weekly|monthly
   --chart auto|bar|heatmap|line|dashboard
+  --analysis standard|deep|full
+  --noise-threshold 0..100（越低保留越多）
   --max-messages N（默认 10000）
   --skip-cleanup（跳过本次运行前清理）
 
@@ -54,7 +56,7 @@ case "$cmd" in
         --chat) chat="${2:-}"; shift 2 ;;
         --today|--yesterday) render_args+=("$1"); shift ;;
         --skip-cleanup) skip_cleanup=1; shift ;;
-        --date|--start|--end|--last|--hours|--day-start|--max-messages|--preset|--chart)
+        --date|--start|--end|--last|--hours|--day-start|--max-messages|--preset|--chart|--analysis|--noise-threshold)
           [[ $# -ge 2 ]] || { echo "参数 $1 缺少值" >&2; exit 1; }
           render_args+=("$1" "$2"); shift 2 ;;
         *) echo "未知参数：$1" >&2; usage; exit 1 ;;

@@ -48,6 +48,9 @@ def main():
     for key in ("activity_chart", "activity_heatmap", "activity_truncated", "activity_day_start"):
         if key in compressed:
             metrics[key] = compressed[key]
+    for key in ("analysis_mode","noise_threshold"):
+        if key in compressed:
+            metrics[key] = compressed[key]
     if context.get("report_preset"):
         metrics["report_preset"] = context["report_preset"]
     data["report_meta"] = metrics
@@ -59,6 +62,11 @@ def main():
     if "top_speakers" in compressed:
         # 数据层统计优先于 LLM 输出，保留 avatar_username，尤其是“我”的真实 wxid。
         data["top_speakers"] = compressed["top_speakers"][:6]
+    if context.get("is_group") and "group_speaker_ranking" in compressed:
+        data["top_speakers"] = compressed["group_speaker_ranking"][:10]
+        metrics["speaker_display"] = "group_rank"
+        if compressed.get("self_rank_outside_top"):
+            data["self_rank_outside_top"] = compressed["self_rank_outside_top"]
     if "hot_words" in compressed:
         # 空数组也是合法结果，表示该区间没有稳定热词。
         data["keyword_tags"] = compressed["hot_words"][:8]
@@ -69,7 +77,7 @@ def main():
     compressed_chars = metrics.get("compressed_chars", 0)
     tokens_saved = metrics.get("estimated_tokens_saved", 0)
     chars_saved = metrics.get("chars_saved", 0)
-    if raw_chars and compressed_chars:
+    if raw_chars and compressed_chars and metrics.get("analysis_mode") != "full":
         prefix.append(f"原始文本约 {raw_chars} 字，压缩提取为 {compressed_chars} 字，减少约 {chars_saved} 字。")
     if tokens_saved:
         prefix.append(f"按当前中文场景粗估，约减少 {tokens_saved} 个输入 tokens 消耗。")
