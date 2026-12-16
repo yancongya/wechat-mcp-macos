@@ -97,6 +97,15 @@ bash scripts/chat-summary-workflow.sh render /path/to/summary.json
 backend/.venv/bin/python cleanup.py --check
 ```
 
+#### 日报 / 周报 / 月报预设
+
+`prepare` 支持 `--preset daily|weekly|monthly`：未指定日期时分别取昨天、最近 7 个完整逻辑日、上一完整自然月；明确指定日期优先。`--chart auto|bar|heatmap|line|dashboard` 可指定图表；默认单日柱状、2–31 天使用同面板的每日趋势 + 日期 × 小时热力图 + 底部羽化热度条，超过 31 天保留趋势和热度条。图表不影响原有摘要、发言引用、头像及统计组件。
+
+```bash
+bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset weekly --skip-cleanup
+bash scripts/chat-summary-workflow.sh render /path/to/summary.json
+```
+
 #### summary.json 字段规范
 
 ```json
@@ -222,7 +231,7 @@ cp -r plugin ~/.hanako/plugins/wechat-mcp
 
 当前 enrich + render 默认会在长图里补充：
 - 标题下统计说明：原始文本字数、压缩后字数、约减少的 tokens 百分比
-- 自适应热度曲线：单日/不超过 48 小时按小时，多日/周报按 04:00 逻辑日统计每天消息量
+- 自适应活动图：单日小时柱状、周报和月报用同面板的每日趋势 + 日期 × 小时热力图 + 底部羽化热度条
 - 活跃群友头像 + 名字 + 消息数
 - 关键词 tag
 - 省流版（自动过滤技术指标行，避免与顶部统计说明重复）

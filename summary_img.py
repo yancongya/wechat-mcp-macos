@@ -314,10 +314,44 @@ def calc_summary_height(summary_items, f_summary, content_w, s):
     return h
 
 
+def activity_ribbon(width, height, counts, scale):
+    """Smoothly shade between date centers; fade both edges instead of drawing cells."""
+    ribbon = Image.new("RGBA", (width, height))
+    if not counts or width < 1 or height < 1:
+        return ribbon
+    low, high = (220, 194, 163), (112, 45, 30)
+    peak = max(counts) or 1
+    stops = [(n / peak) ** .65 for n in counts]
+    def smooth(t):
+        t = max(0, min(1, t))
+        return t*t*(3-2*t)
+    pixels=[]
+    for y in range(height):
+        edge_y = min(y + .5, height - y - .5)
+        ay = smooth(edge_y / max(2,3*scale))
+        for x in range(width):
+            t=max(0,min(len(stops)-1,(x+.5)*len(stops)/width-.5))
+            left=int(t); frac=smooth(t-left)
+            amount=stops[left]+(stops[min(len(stops)-1,left+1)]-stops[left])*frac
+            rgb=tuple(round(a+(b-a)*amount) for a,b in zip(low,high))
+            ax=smooth(min(x+.5,width-x-.5)/max(2,7*scale))
+            pixels.append((*rgb,round(255*ax*ay)))
+    ribbon.putdata(pixels)
+    return ribbon
+
+
 def calc_dashboard_height(report_meta, activity, top_speakers, keyword_tags, s):
     if not (activity or top_speakers or keyword_tags):
         return 0
-    h = int(86 * s)
+    heatmap = report_meta.get("activity_heatmap")
+    chart = report_meta.get("activity_chart")
+    rows = len(heatmap["rows"]) if heatmap else 0
+    row_height = 14 if rows > 14 else 18
+    h = int((110 + row_height*rows if heatmap else 86) * s)
+    if chart in ("dashboard","line") and report_meta.get("activity_granularity") == "day":
+        h += int((155 if heatmap else 32)*s)
+    if report_meta.get("activity_truncated"):
+        h += int(18 * s)
     if top_speakers:
         rows = (len(top_speakers) + 2) // 3
         h += rows * int(44 * s)
@@ -336,41 +370,129 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
     f_meta = get_font(int(11 * s))
     f_small = get_font(int(10 * s))
 
-    if activity:
+    if report_meta.get("activity_truncated"):
+        draw.text((PAD,cy), "只显示本次采样；消息达到读取上限，计数不是完整总量。", fill=ACCENT[0], font=f_meta)
+        cy += int(18*s)
+    heatmap = report_meta.get("activity_heatmap")
+    combined = bool(heatmap and report_meta.get("activity_chart") == "dashboard" and activity)
+    default_pad = PAD
+    if combined:
+        row_h_units = 14 if len(heatmap["rows"]) > 14 else 18
+        panel_bottom = cy + int((246 + row_h_units * len(heatmap["rows"]))*s)
+        draw.rounded_rectangle((PAD,cy,W-PAD,panel_bottom),radius=int(12*s),fill=(250,245,236),outline=C_DIV,width=max(1,s))
+        PAD += int(16*s)
+        cy += int(12*s)
+    if activity and (not heatmap or report_meta.get("activity_chart") == "dashboard"):
         granularity = report_meta.get("activity_granularity", "hour")
-        section_title = "📈 每日热度" if granularity == "day" else "📈 时间段热度"
-        chart_title = "每日消息量" if granularity == "day" else "时间段热度"
-        draw.text((PAD, cy), section_title, fill=C_TITLE, font=f_sec)
-        cy += int(22 * s)
+        day_strip = granularity == "day" and report_meta.get("activity_chart") in ("dashboard","line")
+        section_title = "每日热度" if granularity == "day" else "分时消息量"
+        chart_title = "消息数" if combined else ("每日消息量" if granularity == "day" else "时间段热度")
+        if not combined:
+            draw.text((PAD, cy), section_title, fill=C_TITLE, font=f_sec)
+            cy += int(22 * s)
         chart_h = int(64 * s)
         chart_x = PAD
         chart_y = cy
         chart_w = W - 2 * PAD
-        draw.rounded_rectangle([chart_x, chart_y, chart_x + chart_w, chart_y + chart_h], radius=int(8 * s), fill=C_QUOTE_BG)
+        if not combined:
+            draw.rounded_rectangle([chart_x, chart_y, chart_x + chart_w, chart_y + chart_h], radius=int(8 * s), fill=C_QUOTE_BG)
         counts = [a.get('count', 0) for a in activity]
         max_count = max(counts) if counts else 1
         points = []
         inner_pad = int(10 * s)
         denominator = max(len(activity) - 1, 1)
+        slot_w = (chart_w-inner_pad*2)/max(1,len(activity))
+        def x_for(idx):
+            if day_strip:
+                return chart_x+inner_pad+(idx+.5)*slot_w
+            return chart_x+inner_pad+idx*((chart_w-inner_pad*2)/denominator)
         for idx, item in enumerate(activity):
-            x = chart_x + inner_pad + idx * ((chart_w - inner_pad * 2) / denominator)
-            y = chart_y + chart_h - inner_pad - ((item.get('count', 0) / max_count) * (chart_h - inner_pad * 2) if max_count else 0)
+            x = x_for(idx)
+            plot_top = int(21*s) if day_strip else inner_pad
+            y = chart_y + chart_h - inner_pad - ((item.get('count', 0) / max_count) * (chart_h - inner_pad - plot_top) if max_count else 0)
             points.append((x, y))
-        if len(points) >= 2:
-            draw.line(points, fill=ACCENT[1], width=max(2, s))
-        marker_step = 1 if len(points) <= 10 else max(1, len(points) // 6)
-        for px, py in points[::marker_step]:
-            draw.ellipse([px - 2 * s, py - 2 * s, px + 2 * s, py + 2 * s], fill=ACCENT[1])
+        if report_meta.get("activity_chart") == "bar":
+            baseline = chart_y+chart_h-inner_pad
+            width = min(int(14*s),max(s,int((chart_w-2*inner_pad)/max(len(points),1)*.55)))
+            for item,(px,py) in zip(activity,points):
+                if item.get("in_range",True) and item.get("count",0)>0:
+                    draw.rounded_rectangle((px-width/2,py,px+width/2,baseline),radius=min(s,width//2),fill=ACCENT[1])
+        else:
+            # Do not connect unobserved slots in partial-day reports.
+            for i in range(1,len(points)):
+                if activity[i-1].get("in_range",True) and activity[i].get("in_range",True):
+                    draw.line(points[i-1:i+1],fill=ACCENT[1],width=max(2,s))
+            marker_step = 1 if len(points)<=10 else max(1,len(points)//6)
+            for i in range(0,len(points),marker_step):
+                if activity[i].get("in_range",True):
+                    px,py=points[i]
+                    draw.ellipse((px-2*s,py-2*s,px+2*s,py+2*s),fill=ACCENT[1])
         draw.text((chart_x + int(10 * s), chart_y + int(6 * s)), chart_title, fill=C_TITLE, font=f_meta)
+        label_y = chart_y+chart_h-int(14*s)
+        if day_strip and not combined:
+            strip_y=chart_y+chart_h+int(6*s)
+            bar=activity_ribbon(chart_w-2*inner_pad,int(10*s),counts,s)
+            img.paste(bar,(chart_x+inner_pad,strip_y),bar)
+            label_y=strip_y+int(13*s)
         tick_count = min(len(activity), 7)
         tick_indices = sorted({round(i * (len(activity) - 1) / max(tick_count - 1, 1)) for i in range(tick_count)})
         for tick in tick_indices:
             item = activity[tick]
             label = str(item.get('label') or item.get('date') or item.get('hour') or tick)
-            tx = chart_x + inner_pad + tick * ((chart_w - inner_pad * 2) / denominator)
+            tx = x_for(tick)
             label_w = f_small.getbbox(label)[2]
-            draw.text((tx - label_w / 2, chart_y + chart_h - int(14 * s)), label, fill=C_META, font=f_small)
-        cy += chart_h + int(14 * s)
+            draw.text((tx - label_w / 2, label_y), label, fill=C_META, font=f_small)
+        cy += chart_h + int((12 if combined else (35 if day_strip else 14)) * s)
+
+    if heatmap:
+        draw.text((PAD, cy), "群聊热力图｜日期 × 小时" if report_meta.get("is_group",True) else "对话热力图｜日期 × 小时", fill=C_TITLE, font=f_sec)
+        cy += int(23*s)
+        boundary=report_meta.get("activity_day_start","04:00")
+        draw.text((PAD,cy), f"每格为 1 小时的消息数，从 {boundary} 起算；空白为区间外，右侧为当天合计", fill=C_META,font=f_meta)
+        cy += int(22*s)
+        left=PAD+int(54*s)
+        unit=(W-2*PAD-int(101*s))/24
+        row_h=int((14 if len(heatmap["rows"])>14 else 18)*s)
+        palette=[(238,230,219),(232,202,160),(215,157,99),(188,107,60),(151,72,43),(107,43,29)]
+        thresholds=[1,5,15,40,80]
+        hi=max((n for row in heatmap["rows"] for n in row if n is not None),default=0)
+        for k,label in enumerate(heatmap["hours"]):
+            if k%3==0 or k==23:
+                draw.text((left+unit*(k+.5)-f_small.getbbox(label)[2]/2,cy),label,fill=C_META,font=f_small)
+        draw.text((W-PAD-int(35*s),cy),"合计",fill=C_META,font=f_small)
+        cy += int(16*s)
+        for di,(day,row,total) in enumerate(zip(heatmap["days"],heatmap["rows"],heatmap["totals"])):
+            y=cy+di*row_h
+            draw.text((PAD+int(2*s),y+int(2*s)),day,fill=C_META,font=f_meta)
+            for k,n in enumerate(row):
+                if n is None:
+                    continue
+                a=left+k*unit; color=palette[sum(n>=v for v in thresholds)]
+                draw.rounded_rectangle((round(a),y,round(a+unit)-int(2*s),y+row_h-int(3*s)),radius=int(2*s),fill=color)
+                if n==hi and n:
+                    lab=str(n); ink=(255,255,255) if n>=15 else C_TITLE
+                    if f_small.getbbox(lab)[2] < unit-int(2*s):
+                        draw.text((a+(unit-f_small.getbbox(lab)[2])/2,y+int(1*s)),lab,fill=ink,font=f_small)
+            draw.text((W-PAD-int(35*s),y+int(2*s)),str(total),fill=C_TITLE,font=f_meta)
+        cy += len(heatmap["rows"])*row_h+int(10*s)
+        x=PAD
+        for k,label in enumerate(("0","1–4","5–14","15–39","40–79","80+")):
+            draw.rounded_rectangle((x,cy,x+int(11*s),cy+int(11*s)),radius=int(2*s),fill=palette[k])
+            draw.text((x+int(15*s),cy),label,fill=C_META,font=f_small)
+            x += int(42*s)+f_small.getbbox(label)[2]
+        cy += int(26*s)
+    if combined:
+        draw.text((PAD,cy), "本期日活跃度  ·  色深表示消息更多", fill=C_META,font=f_meta)
+        strip_y=cy+int(15*s)
+        bar=activity_ribbon(chart_w-2*inner_pad,int(12*s),counts,s)
+        img.paste(bar,(chart_x+inner_pad,strip_y),bar)
+        labels=sorted({round(i*(len(activity)-1)/max(min(len(activity),7)-1,1)) for i in range(min(len(activity),7))})
+        for k in labels:
+            label=activity[k]["label"]
+            tw=f_small.getbbox(label)[2]
+            draw.text((x_for(k)-tw/2,strip_y+int(16*s)),label,fill=C_META,font=f_small)
+        PAD=default_pad
+        cy=panel_bottom+int(15*s)
 
     if top_speakers:
         participant_label = "🙋 活跃群友" if report_meta.get("is_group", True) else "🙋 对话参与者"

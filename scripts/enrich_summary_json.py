@@ -45,6 +45,11 @@ def main():
 
     metrics["is_group"] = bool(context.get("is_group", True))
     metrics["activity_granularity"] = compressed.get("activity_granularity", "hour")
+    for key in ("activity_chart", "activity_heatmap", "activity_truncated", "activity_day_start"):
+        if key in compressed:
+            metrics[key] = compressed[key]
+    if context.get("report_preset"):
+        metrics["report_preset"] = context["report_preset"]
     data["report_meta"] = metrics
     # 新数据使用自适应 activity；兼容旧 context 的 activity_by_hour。
     if "activity" in compressed:

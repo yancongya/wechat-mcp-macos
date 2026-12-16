@@ -80,9 +80,20 @@ def main():
         fail("小时热度 activity 必须包含 24 个点")
     if granularity == "day" and not all(item.get("date") for item in activity):
         fail("每日热度 activity 必须为每个点提供 date")
-    if granularity == "day" and len(activity) < 2:
+    if granularity == "day" and len(activity) < 2 and report_meta.get("activity_chart") not in ("heatmap","dashboard"):
         warn("每日热度不足 2 天，建议改用小时热度")
 
+    if report_meta.get("activity_chart") in ("heatmap","dashboard"):
+        hm=report_meta.get("activity_heatmap",{})
+        days,hours,rows,totals=(hm.get(k,[]) for k in ("days","hours","rows","totals"))
+        if not (1<=len(days)==len(rows)==len(totals)==len(activity)<=31 and len(hours)==24):
+            fail("热力图维度必须是逻辑日 × 24 小时")
+        if any(len(row)!=24 or any(n is not None and (type(n) is not int or n<0) for n in row) for row in rows):
+            fail("热力图格子必须是非负计数或空值")
+        if [sum(n or 0 for n in row) for row in rows]!=totals or [a["count"] for a in activity]!=totals:
+            fail("热力图每行合计必须与日统计一致")
+        if sum(totals)!=report_meta.get("message_count"):
+            fail("热力图总量必须与消息统计一致")
     non_zero = [x for x in activity if x.get("count", 0) > 0]
     if not non_zero:
         warn("activity 全为 0，可能当天确实无消息，也可能统计异常")

@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 from chat_query import query_messages
 from date_range import resolve_date_range
+from report_activity import PRESETS, CHARTS, period_defaults, select_chart, activity_payload
 
 
 # ── registry 加载 ──
@@ -580,6 +581,8 @@ def main():
     parser.add_argument("--today", action="store_true", help="今天，按日界线计算")
     parser.add_argument("--yesterday", action="store_true", help="昨天，按日界线计算")
     parser.add_argument("--last", help="快捷范围，如 7d、12h")
+    parser.add_argument("--preset", choices=PRESETS, default="auto", help="报告周期预设")
+    parser.add_argument("--chart", choices=CHARTS, default="auto", help="活动图覆盖")
     parser.add_argument("--day-start", default="04:00", help="每日边界，默认 04:00")
     parser.add_argument("--max-messages", type=int, default=None, help="最大读取消息数，默认 10000")
     parser.add_argument("--type", choices=["group", "contact", "auto"], default="auto",
@@ -647,18 +650,20 @@ def main():
     pipeline_args = prompt_entry.get("input", {}).get("pipeline_args", {})
     default_hours = pipeline_args.get("hours", defaults.get("hours", 0))
     explicit_range = any((args.date_value, args.start_value, args.end_value, args.today, args.yesterday, args.last))
-    range_hours = args.hours if args.hours is not None else (None if explicit_range else default_hours)
     try:
+        defaults_for_period = {} if explicit_range else period_defaults(args.preset, args.day_start)
+        range_hours = args.hours if args.hours is not None else (None if explicit_range or defaults_for_period else default_hours)
         date_range = resolve_date_range(
             date_value=args.date_value,
-            start_value=args.start_value,
-            end_value=args.end_value,
+            start_value=args.start_value or defaults_for_period.get("start_value"),
+            end_value=args.end_value or defaults_for_period.get("end_value"),
             hours=range_hours,
             today=args.today,
-            yesterday=args.yesterday,
+            yesterday=args.yesterday or defaults_for_period.get("yesterday",False),
             last=args.last,
             day_start=args.day_start,
         )
+        select_chart(date_range,args.chart)
     except ValueError as exc:
         parser.error(str(exc))
     limit = args.max_messages or pipeline_args.get("limit", defaults.get("max_messages", 10000))
@@ -681,6 +686,8 @@ def main():
             is_group=is_group,
             date_range=date_range,
         )
+
+    compressed.update(activity_payload(messages,date_range,args.chart,truncated))
 
     # ── 变量 ──
     today = datetime.now().strftime("%Y-%m-%d")
@@ -732,6 +739,7 @@ def main():
             "hours": range_hours,
             "range": date_range.to_dict(),
             "truncated": truncated,
+            "report_preset": args.preset,
             "max_messages": limit,
             "stats": stats,
             "mode": mode,
