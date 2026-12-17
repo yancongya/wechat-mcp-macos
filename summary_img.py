@@ -20,6 +20,9 @@ import json
 import sys
 import os
 import hashlib
+from contextlib import closing
+from io import BytesIO
+from tempfile import TemporaryDirectory
 import sqlite3
 from pathlib import Path
 
@@ -194,6 +197,64 @@ def load_avatar(username, db_dir, keys, size=48, display_name_to_username=None):
     return None
 
 
+class PrivateAvatars:
+    """An isolated local avatar snapshot; never resolve by display name."""
+    def __init__(self, connection):
+        self.connection = connection
+        self.cache = {}
+        self.drawn = 0
+        self.missing = {"no_identity": 0, "not_cached": 0, "unreadable": 0}
+
+    @property
+    def expected(self):
+        return self.drawn + sum(self.missing.values())
+
+    def __call__(self, username, size):
+        if not username:
+            self.missing["no_identity"] += 1
+            return None
+        key = (username, size)
+        if key not in self.cache:
+            row = self.connection.execute("SELECT image_buffer FROM head_image WHERE username=?", (username,)).fetchone()
+            if not row or not row[0]:
+                self.cache[key] = (None, "not_cached")
+            else:
+                try:
+                    with Image.open(BytesIO(row[0])) as im:
+                        icon = im.convert("RGB").resize((size,size), Image.Resampling.LANCZOS)
+                    mask = Image.new("L",(size,size))
+                    ImageDraw.Draw(mask).ellipse((0,0,size-1,size-1),fill=255)
+                    icon.putalpha(mask)
+                    self.cache[key] = (icon,None)
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    self.cache[key] = (None,"unreadable")
+        icon, error = self.cache[key]
+        if error:
+            self.missing[error] += 1
+        else:
+            self.drawn += 1
+        return icon
+
+
+def open_private_avatar_store(root, source_account):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from wechat_mcp_macos.config import load_config
+    from wechat_mcp_macos.key_extractor import get_cached_keys
+    from crypto.decrypt import full_decrypt, decrypt_wal
+    account_dir = Path(load_config()["db_dir"]).resolve()
+    if hashlib.sha256(os.fsencode(account_dir)).hexdigest() != source_account:
+        raise ValueError("出图时本机微信账户已切换；请切回本次取数账户")
+    source = account_dir / "head_image" / "head_image.db"
+    keys = {k.replace(chr(92), "/"): v for k, v in (get_cached_keys() or {}).items()}
+    key = bytes.fromhex(keys["head_image/head_image.db"]["enc_key"])
+    snapshot = root / "avatars.sqlite3"
+    full_decrypt(str(source), str(snapshot), key)
+    wal = str(source) + "-wal"
+    if os.path.isfile(wal):
+        decrypt_wal(wal, str(snapshot), key)
+    return sqlite3.connect(f"{snapshot.as_uri()}?mode=ro", uri=True)
+
+
 def draw_avatar_placeholder(draw, x, y, size, name, color):
     """绘制头像占位符（首字母）"""
     # 圆形背景
@@ -361,7 +422,7 @@ def activity_ribbon(width, height, counts, scale):
     return ribbon
 
 
-def draw_speaker_ranking(img, draw, cy, W, PAD, s, report_meta, speakers, avatars_enabled, db_dir, keys, name_map):
+def draw_speaker_ranking(img, draw, cy, W, PAD, s, report_meta, speakers, avatars_enabled, db_dir, keys, name_map, avatar_lookup=None):
     title=get_font(int(16*s)); body=get_font(int(13*s)); small=get_font(int(11*s))
     ink=C_TITLE; quiet=C_META
     draw.text((PAD,cy),"活跃群友 · 前十",fill=ink,font=title)
@@ -379,7 +440,8 @@ def draw_speaker_ranking(img, draw, cy, W, PAD, s, report_meta, speakers, avatar
         return t+"…"
     def portrait(sp,x,y,size,color):
         key=sp.get("avatar_username") or sp.get("avatar_name") or sp["name"]
-        avatar=load_avatar(key,db_dir,keys,size,name_map) if avatars_enabled else None
+        avatar = (avatar_lookup(sp.get("avatar_username"), size) if avatar_lookup is not None
+                  else load_avatar(key, db_dir, keys, size, name_map) if avatars_enabled else None)
         if avatar:
             img.paste(avatar,(x,y),avatar)
         else:
@@ -438,7 +500,7 @@ def calc_dashboard_height(report_meta, activity, top_speakers, keyword_tags, s):
     return h
 
 
-def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers, keyword_tags, avatars_enabled, db_dir, keys, display_name_to_username):
+def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers, keyword_tags, avatars_enabled, db_dir, keys, display_name_to_username, avatar_lookup=None):
     if not (activity or top_speakers or keyword_tags):
         return cy
     f_sec = get_font(int(16 * s))
@@ -485,10 +547,11 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
         for idx, item in enumerate(activity):
             x = x_for(idx)
             plot_top = int(21*s) if day_strip else inner_pad
-            y = chart_y + chart_h - inner_pad - ((item.get('count', 0) / max_count) * (chart_h - inner_pad - plot_top) if max_count else 0)
+            bottom_pad = inner_pad if day_strip else int(20*s)
+            y = chart_y + chart_h - bottom_pad - ((item.get('count', 0) / max_count) * (chart_h - bottom_pad - plot_top) if max_count else 0)
             points.append((x, y))
         if report_meta.get("activity_chart") == "bar":
-            baseline = chart_y+chart_h-inner_pad
+            baseline = chart_y+chart_h-int(20*s)
             width = min(int(14*s),max(s,int((chart_w-2*inner_pad)/max(len(points),1)*.55)))
             for item,(px,py) in zip(activity,points):
                 if item.get("in_range",True) and item.get("count",0)>0:
@@ -517,7 +580,7 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
             label = str(item.get('label') or item.get('date') or item.get('hour') or tick)
             tx = x_for(tick)
             label_w = f_small.getbbox(label)[2]
-            draw.text((tx - label_w / 2, label_y), label, fill=C_META, font=f_small)
+            draw.text((tx - label_w / 2, label_y), label, fill=C_META if item.get("in_range", True) else C_DIV, font=f_small)
         cy += chart_h + int((12 if combined else (35 if day_strip else 14)) * s)
 
     if heatmap:
@@ -592,7 +655,7 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
         cy=panel_bottom+int(15*s)
 
     if top_speakers and report_meta.get("speaker_display")=="group_rank":
-        cy=draw_speaker_ranking(img,draw,cy,W,PAD,s,report_meta,top_speakers,avatars_enabled,db_dir,keys,display_name_to_username)
+        cy=draw_speaker_ranking(img,draw,cy,W,PAD,s,report_meta,top_speakers,avatars_enabled,db_dir,keys,display_name_to_username,avatar_lookup)
     elif top_speakers:
         participant_label = "🙋 活跃群友" if report_meta.get("is_group", True) else "🙋 对话参与者"
         draw.text((PAD, cy), participant_label, fill=C_TITLE, font=f_meta)
@@ -607,7 +670,8 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
             name = sp.get('name', '群友')
             avatar_key = sp.get('avatar_username') or sp.get('avatar_name') or name
             if avatars_enabled:
-                avatar = load_avatar(avatar_key, db_dir, keys, avatar_size, display_name_to_username)
+                avatar = (avatar_lookup(sp.get("avatar_username"), avatar_size) if avatar_lookup is not None
+                          else load_avatar(avatar_key, db_dir, keys, avatar_size, display_name_to_username))
                 if avatar:
                     img.paste(avatar, (x, y), avatar)
                 else:
@@ -619,7 +683,7 @@ def draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers
         cy += ((len(top_speakers) + 2) // 3) * int(44 * s)
 
     if keyword_tags:
-        draw.text((PAD, cy), "🏷️ 关键词", fill=C_TITLE, font=f_meta)
+        draw.text((PAD, cy), "关键词", fill=C_TITLE, font=f_meta)
         cy += int(18 * s)
         x = PAD
         row_h = int(22 * s)
@@ -663,7 +727,7 @@ def draw_repository_footer(img, draw, cy, W, PAD, s):
     return cy+height
 
 
-def render(data, output_path, scale=2, db_dir=None, keys=None):
+def render(data, output_path, scale=2, db_dir=None, keys=None, avatar_lookup=None):
     """scale: 缩放倍数，2=2x 高清"""
     import random
     
@@ -692,7 +756,7 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
 
     # 构建显示名到用户名的映射（用于头像查找）
     display_name_to_username = {}
-    if db_dir and keys:
+    if avatar_lookup is None and db_dir and keys:
         try:
             contact_enc = os.path.join(db_dir, 'contact/contact.db')
             contact_key = bytes.fromhex(keys['contact/contact.db']['enc_key'])
@@ -719,7 +783,7 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
             pass
 
     # 计算高度（带 50% 安全余量，防止预计算偏差导致内容写出画布）
-    avatars_enabled = db_dir is not None and keys is not None
+    avatars_enabled = avatar_lookup is not None or (db_dir is not None and keys is not None)
     H = int(60 * s)
     H += int(32 * s) + int(8 * s) + int(20 * s) + int(24 * s) + int(16 * s)
     
@@ -769,17 +833,17 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     cy += int(40 * s)
 
     # 日期和统计
-    m = f"📅 {header['date']}  ·  {header['stats']}"
-    bb = f_meta.getbbox(m)
-    draw.text(((W - (bb[2] - bb[0])) // 2, cy), m, fill=C_META, font=f_meta)
-    cy += int(20 * s)
+    for value in (header.get("chat"), header["date"], header["stats"]):
+        for line in wrap_text(value, f_meta, CONTENT_W) if value else ():
+            draw.text(((W - f_meta.getlength(line)) // 2, cy), line, fill=C_META, font=f_meta)
+            cy += int(19*s)
 
     if report_meta:
         reduced_pct = max(0, round(100 - float(report_meta.get("compression_ratio", 0)), 1))
         raw_chars = report_meta.get('raw_chars', 0)
         compressed_chars = report_meta.get('compressed_chars', 0)
         if report_meta.get("analysis_mode") == "full":
-            meta2 = f"全文分析 · 已纳入 {report_meta.get('analysis_message_count',report_meta.get('message_count',0))} 条已读取消息"
+            meta2 = f"全文输入 · 已读取 {report_meta.get('analysis_message_count',report_meta.get('message_count',0))} 条消息"
         else:
             meta2 = f"原始文本 {raw_chars} 字 → 上下文 {compressed_chars} 字"
             if raw_chars and reduced_pct:
@@ -789,7 +853,7 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
         cy += int(18 * s)
 
     # 热词标签
-    hw = f"🔥 热词：{header['hot_word']}"
+    hw = f"热词：{header['hot_word']}"
     bb = f_tag.getbbox(hw)
     hw_w = bb[2] - bb[0] + int(20 * s)
     
@@ -805,14 +869,14 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     draw.line([(PAD + int(24 * s), cy), (W - PAD - int(24 * s), cy)], fill=C_DIV, width=s)
     cy += int(16 * s)
 
-    cy = draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers, keyword_tags, avatars_enabled, db_dir, keys, display_name_to_username)
+    cy = draw_dashboard(img, draw, cy, W, PAD, s, report_meta, activity, top_speakers, keyword_tags, avatars_enabled, db_dir, keys, display_name_to_username, avatar_lookup)
 
     # 省流版
     if summary_items:
         # 省流版标题
         draw.rounded_rectangle([PAD, cy, PAD + int(4 * s), cy + int(18 * s)],
                                radius=int(2 * s), fill=ACCENT[1])
-        draw.text((PAD + int(10 * s), cy), "📌 省流版", fill=C_TITLE, font=f_sec)
+        draw.text((PAD + int(10 * s), cy), "全文提要", fill=C_TITLE, font=f_sec)
         cy += int(24 * s)
         
         # 省流版内容（过滤掉压缩技术指标行）
@@ -875,13 +939,17 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
         for quote in topic.get("quotes", []):
             name, q, avatar_key = normalize_quote(quote)
 
-            # 引用条背景
-            draw.rounded_rectangle([PAD + int(30 * s), cy, W - PAD - int(24 * s), cy + int(20 * s)],
-                                   radius=int(4 * s), fill=C_QUOTE_BG)
+            lines = wrap_text(q, f_quote, CONTENT_W - int(75*s) - avatar_size)
+            body_height = max(avatar_size, int(20*s) + len(lines)*int(16*s))
+            quote_top = cy
+            draw.rounded_rectangle([PAD + int(30*s), cy, W - PAD - int(24*s), cy + body_height + int(6*s)],
+                                   radius=int(4*s), fill=C_QUOTE_BG)
+            cy += int(3*s)
             
             # 头像
             if avatars_enabled:
-                avatar = load_avatar(avatar_key, db_dir, keys, avatar_size, display_name_to_username)
+                avatar = (avatar_lookup(quote.get("avatar_username"), avatar_size) if avatar_lookup is not None
+                          else load_avatar(avatar_key, db_dir, keys, avatar_size, display_name_to_username))
                 if avatar:
                     img.paste(avatar, (PAD + int(30 * s), cy), avatar)
                 else:
@@ -895,10 +963,10 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
             draw.text((text_x, cy + int(2 * s)), name, fill=color, font=f_name)
             cy += int(20 * s)
             
-            for line in wrap_text(q, f_quote, CONTENT_W - int(60 * s) - avatar_size):
+            for line in lines:
                 draw.text((text_x, cy), line, fill=C_BODY_LIGHT, font=f_quote)
                 cy += int(16 * s)
-            cy += int(8 * s)
+            cy = quote_top + body_height + int(14*s)
 
         # 分隔线
         if si < len(topics) - 1:
@@ -911,11 +979,17 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
     draw.line([(PAD + int(24 * s), cy), (W - PAD - int(24 * s), cy)], fill=C_DIV, width=s)
     cy += int(14 * s)
     
+    if avatar_lookup is not None and avatar_lookup.expected > avatar_lookup.drawn:
+        message = f"头像：{avatar_lookup.drawn}/{avatar_lookup.expected} 张来自本机，其余以占位显示。"
+        draw.text((PAD+int(24*s), cy), message, fill=C_META, font=f_footer)
+        cy += int(18*s)
     cy = draw_repository_footer(img, draw, cy, W, PAD, s)
 
     # 根据实际内容计算最终高度（基于底部装饰位置 + 留白）
     padding = int(20 * s)
     final_h = cy + padding
+    if final_h > H and report_meta.get("delivery_profile") == "private":
+        raise ValueError("版面超过预排画布，避免裁切，不生成正式交付")
     if final_h > H:
         # 如果超出画布，需要扩展
         import random
@@ -941,13 +1015,61 @@ def render(data, output_path, scale=2, db_dir=None, keys=None):
 
 # ── 入口 ──
 
+def render_private(data, output, scale=2):
+    meta = data.get("report_meta", {})
+    if meta.get("delivery_profile") != "private" or not data.get("report_run_id") or meta.get("activity_truncated") is not False:
+        raise ValueError("正式私有模式只能渲染已通过同次取数校验的稿件")
+    if output.suffix.lower() != ".png" or not 1 <= scale <= 4:
+        raise ValueError("正式交付只支持 PNG，缩放限 1–4")
+    expected = (len(data.get("top_speakers", [])) + bool(data.get("self_rank_outside_top"))
+                + sum(len(topic.get("quotes", [])) for topic in data["topics"]))
+    receipt = output.with_suffix(".receipt.json")
+    with TemporaryDirectory(prefix=".wechat-render-", dir=output.parent.resolve()) as tmp:
+        root = Path(tmp)
+        png = root / "summary.png"
+        proof = root / "receipt.json"
+        if expected:
+            try:
+                connection = open_private_avatar_store(root, meta.get("source_account"))
+            except (OSError, KeyError, ImportError, RuntimeError, SystemExit) as exc:
+                raise ValueError("本机头像库未成功载入；未生成正式日报") from exc
+            with closing(connection):
+                lookup = PrivateAvatars(connection)
+                render(data, png, scale=scale, avatar_lookup=lookup)
+            if lookup.expected != expected or not lookup.drawn:
+                raise ValueError("头像槽位未完整验证或全部缺失；未生成正式日报")
+            counts = {"expected": expected, "drawn": lookup.drawn, "fallback": lookup.missing}
+        else:
+            render(data, png, scale=scale)
+            counts = {"expected": 0, "drawn": 0, "fallback": {}}
+        with Image.open(png) as image:
+            width, height = image.size
+            if image.format != "PNG" or width != BASE_W * scale or height < width // 2:
+                raise ValueError("PNG 格式或尺寸不符合正式交付")
+            image.verify()
+        proof.write_text(json.dumps({
+            "profile": "private",
+            "report_run_id": data["report_run_id"],
+            "report_status": data["report_status"],
+            "png": output.name,
+            "sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
+            "width": width, "height": height,
+            "avatars": counts,
+            "visual_review": "pending",
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(png, output)
+        os.replace(proof, receipt)
+    return receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description="群聊日报长图生成器 - 纸张纹理版")
     parser.add_argument("--input", "-i", help="输入 JSON 文件路径")
     parser.add_argument("--output", "-o", default="/tmp/group-summary.png", help="输出图片路径")
     parser.add_argument("--scale", "-s", type=int, default=2, help="缩放倍数，默认 2（2x 高清）")
     parser.add_argument("--schema", action="store_true", help="输出 JSON schema")
-    parser.add_argument("--no-avatars", action="store_true", help="不显示头像")
+    parser.add_argument("--no-avatars", action="store_true", help="兼容离线渲染，不读取头像或微信配置")
+    parser.add_argument("--profile", choices=("private", "public-demo"), help="正式私有交付 / 合成公开演示")
     args = parser.parse_args()
 
     if args.schema:
@@ -960,11 +1082,25 @@ def main():
     else:
         data = json.load(sys.stdin)
 
+    if args.profile == "private":
+        if args.no_avatars:
+            parser.error("正式私有日报不能关闭头像")
+        try:
+            receipt = render_private(data, Path(args.output), args.scale)
+        except (ValueError, OSError, TypeError, KeyError, sqlite3.Error) as exc:
+            parser.exit(1, f"[FAIL] {exc}\n")
+        print(f"已验证 PNG：{args.output}；本机交付凭据：{receipt}（交付前看图复核）")
+        return
+    if data.get("report_meta", {}).get("delivery_profile") == "private" or data.get("report_run_id"):
+        parser.error("正式私有日报不能通过演示或非正式入口渲染")
+    if args.profile == "public-demo" and data.get("synthetic") is not True:
+        parser.error("公开演示仅接受明确标记 synthetic=true 的合成数据")
+
     # 尝试加载数据库配置
     db_dir = None
     keys = None
     
-    if not args.no_avatars:
+    if not args.no_avatars and args.profile != "public-demo":
         try:
             # 尝试从当前目录加载
             sys.path.insert(0, os.getcwd())

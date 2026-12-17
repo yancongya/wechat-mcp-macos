@@ -32,6 +32,9 @@ def main():
     except Exception as e:
         fail(f"JSON 解析失败: {e}")
 
+    strict = data.get("report_meta", {}).get("delivery_profile") == "private"
+    if strict and (not data.get("report_run_id") or data["report_meta"].get("activity_truncated") is not False):
+        fail("正式日报缺少本次运行标识或读取完整性")
     for key in REQUIRED_ROOT:
         if key not in data:
             fail(f"缺少根字段: {key}")
@@ -41,6 +44,8 @@ def main():
     if not isinstance(data["topics"], list) or not data["topics"]:
         fail("topics 必须是非空数组")
 
+    if strict and (not data["summary"] or any(not isinstance(item, str) or not item.strip() for item in data["summary"])):
+        fail("正式日报必须包含非空提要")
     header = data["header"]
     for key in REQUIRED_HEADER:
         if key not in header or not str(header[key]).strip():
@@ -48,7 +53,8 @@ def main():
 
     for i, topic in enumerate(data["topics"], 1):
         for key in REQUIRED_TOPIC:
-            if key not in topic:
+            if key not in topic or (strict and key != "quotes"
+                                     and (not isinstance(topic[key], str) or not topic[key].strip())):
                 fail(f"topics[{i}] 缺少字段: {key}")
         if not isinstance(topic["quotes"], list):
             fail(f"topics[{i}].quotes 必须是数组")
@@ -57,9 +63,11 @@ def main():
                 for key in REQUIRED_QUOTE:
                     if key not in quote or not str(quote[key]).strip():
                         fail(f"topics[{i}].quotes[{j}] 缺少字段或为空: {key}")
+                if strict and (not quote.get("avatar_username") or type(quote.get("source_id")) is not int):
+                    fail(f"topics[{i}].quotes[{j}] 缺少可核对的发言人或证据")
                 if "avatar_name" not in quote and "avatar_username" not in quote:
                     warn(f"topics[{i}].quotes[{j}] 未提供 avatar_name/avatar_username，可能退回占位头像")
-            elif isinstance(quote, list):
+            elif isinstance(quote, list) and not strict:
                 if len(quote) < 2:
                     fail(f"topics[{i}].quotes[{j}] 旧格式长度不足")
                 warn(f"topics[{i}].quotes[{j}] 仍是旧数组格式，建议改成对象格式")
@@ -73,6 +81,9 @@ def main():
     activity = data.get("activity")
     if not isinstance(activity, list) or not activity:
         fail("activity 必须是非空数组，说明热度数据异常")
+    if strict and (any(type(item.get("count")) is not int or item["count"] < 0 for item in activity)
+                   or sum(item["count"] for item in activity) != report_meta.get("message_count")):
+        fail("消息图表总量与本次读取量不一致")
     granularity = report_meta.get("activity_granularity", "hour")
     if granularity not in ("hour", "day"):
         fail("report_meta.activity_granularity 必须是 hour 或 day")
@@ -95,7 +106,7 @@ def main():
         if sum(totals)!=report_meta.get("message_count"):
             fail("热力图总量必须与消息统计一致")
     non_zero = [x for x in activity if x.get("count", 0) > 0]
-    if not non_zero:
+    if not non_zero and not (strict and report_meta.get("report_status") == "no_messages"):
         warn("activity 全为 0，可能当天确实无消息，也可能统计异常")
 
     top_speakers = data.get("top_speakers")
@@ -123,7 +134,7 @@ def main():
         warn("header.stats 口径看起来不像标准统计行")
 
     summary_text = " ".join(str(x) for x in data.get("summary", []))
-    if "减少" not in summary_text or "tokens" not in summary_text:
+    if not strict and report_meta.get("analysis_mode") != "full" and ("减少" not in summary_text or "tokens" not in summary_text):
         warn("省流版里未检测到 token 节省说明")
 
     print(f"[OK] 校验通过: {path}")

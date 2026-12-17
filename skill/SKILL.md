@@ -139,13 +139,13 @@ bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset daily 
 
 ## 总结图片标准流程
 
-⚠️ **铁律：必须执行完整流水线，禁止跳过任何步骤，禁止手写 summary.json。**
+**正式群报只走 `prepare → 基于证据分析 → render → 看成图 → 交付 PNG`。** 读取全文与详细成稿是两件事；有格式、有图片不等于验收通过。只有用户明确要其他格式才额外交付，不上传原始聊天、分析稿、头像缓存或内部回执。
 
 ### 前置条件
 
 执行前必须满足：
 1. 存在 `backend/.venv` 虚拟环境
-2. 微信数据库密钥已提取
+2. 已有用户授权且可用的微信本机读取配置；不要为了出图重提密钥、扩大读取范围或改用云端原文
 3. 当前目录是项目根目录
 
 ### 步骤 1：运行 prepare（必须）
@@ -153,21 +153,18 @@ bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset daily 
 ```bash
 cd ~/Desktop/OH-WorkSpace/wechat-mcp-macos
 bash scripts/chat-summary-workflow.sh prepare \
-  --chat "钟子鹏" \
-  --start 2026-07-25 \
-  --end 2026-07-31
+  --chat "<确切群名或已核对的稳定 ID>" \
+  --start "2026-12-17 04:00:00" --end "2026-12-17 18:18:49" \
+  --preset daily --analysis full --skip-cleanup
 ```
 
-**此步骤不可跳过**，它会生成：
-- `context.json`：压缩后的聊天上下文（含原始文本字数统计）
-- `pipeline.json`：流水线元数据
-- `prompt.txt`：AI 生成用的 prompt
-
-验证：检查输出目录是否包含这三个文件。
+- 「今天」的日报按北京时间本逻辑日 04:00 到明确截止时刻；不要只传 `--preset daily`（默认昨天）。一次做多个群时统一锁定秒级半开区间 `[start, end)`，逐群核对身份、分开目录。群名不唯一就选已核实的稳定 ID；不能用相似名字或零消息代替确认。
+- 核对本次目录中的 `run.json`、`context.json`、`pipeline.json` 和 `prompt.txt`，确认群、起止时刻、分析档、已读数量和截断状态。标准／深度允许群预设降低读取上限；全文默认走全局上限（当前 10,000），显式 `--max-messages` 仍优先。
+- 触发截断时，在**同一授权区间**提高读取上限重新准备；仍读不全则按不重叠区间核查或报告覆盖缺口，不交付冒充全量的成图。区间外、无法读取和确认零条是不同情况。
 
 ### 步骤 2：AI 生成 summary.json（必须）
 
-读取 `context.json` 和 `prompt.txt`，**严格基于真实压缩上下文**生成 `summary.json`。
+只用当前目录的 `context.json` 和 `prompt.txt` 写 `summary.json`，原样回填 prompt 给出的顶层 `report_run_id`。旧目录没有 `run.json` 就重新准备，不把旧稿放进新统计或跨群复用。若准备阶段确认零消息或只有媒体占位，会生成确定性的同轮 `summary.json`，直接进入出图，不让模型补写聊天。
 
 ⚠️ **禁止手写 JSON**，必须由 AI 分析 context.json 后生成。
 
@@ -175,6 +172,7 @@ bash scripts/chat-summary-workflow.sh prepare \
 
 ```json
 {
+  "report_run_id": "原样回填本轮 prompt 中的值",
   "header": {
     "title": "群名/私聊名 报告类型",
     "date": "YYYY-MM-DD",
@@ -221,12 +219,15 @@ bash scripts/chat-summary-workflow.sh prepare \
 #### 内容要求
 
 - 私聊：提取双方诉求、约定、待办、未决事项、情绪变化。
-- 群聊：提取核心议题、共识、分歧、技巧、资源和待办。
+- 群聊：开头可有短提要；正文按有实际内容的话题展开，讲清起因、关键进展、具体技巧／结论或未决事项。优先覆盖重要讨论和转折，不设统一字数或话题数，不把闲聊或媒体占位写成结论。
+- 只把能和当前群、原话及发言者对应的片段放在引文卡；转述写在正文，涉及隐私或无法安全引用则省略引文。
 - 多日范围：合并重复话题，描述话题演变，不逐条堆砌流水账。
 - 活动图：用 prepare 生成的真实聚合数据和选图预设，摘要阶段不要改写计数。
 - 对验证码、密码、令牌和疑似敏感数字做脱敏。
 - 引用必须包含准确的 `avatar_username`。
 - 群聊活跃榜由真实消息计数生成：冠军、亚军、季军置顶，第 4–10 名顺序列出。同条数按首次发言顺序；本人未进前十则另列，不能挤掉第十名。私聊仍显示双方，不用排行榜。
+
+若压缩上下文不足以支持重要判断或引用，只回读同一已核实会话、同一秒级起止区间，不改用「昨天」或相似群。没有证据就省略并说明。
 
 ### 步骤 3：运行 render（必须）
 
@@ -234,17 +235,9 @@ bash scripts/chat-summary-workflow.sh prepare \
 bash scripts/chat-summary-workflow.sh render /path/to/summary.json
 ```
 
-该步骤依次执行：
+正式入口会先核对本次来源、范围与引用，再补齐统计、校验并渲染。私有报告默认启用本机头像：以实际绘制结果为准；本该有头像却全未加载时不放行，个别缺失允许占位但需说明。公开样稿另走无真实聊天／头像的 `public-demo` 配置，不得借用私有目录。
 
-```text
-enrich_summary_json.py  // 补充统计指标
-→ validate_summary_json.py  // 校验格式
-→ summary_img.py  // 渲染图片
-```
-
-验证：检查输出是否包含 `summary.png`，且图片中原始文本字数不为 0。
-
-成功后交付 `summary.png`。不要只在文字里给出文件路径。
+**出图后还要看实际 PNG**：核对页眉群名、范围及覆盖状态、榜单/引文头像、正文详略、缺字和裁切；验收回执只供本机核对，不能替代看图。成功后以图片附件交付 `summary.png`；两个群各一张，勿附 Markdown、JSON 或仅给路径。
 
 长图页脚的二维码固定指向 `https://github.com/yancongya/wechat-mcp-macos`，不使用报告、群聊或私人链接。
 
@@ -253,7 +246,7 @@ enrich_summary_json.py  // 补充统计指标
 | 错误 | 原因 | 修复 |
 |------|------|------|
 | 活跃群友消息数显示 0 | `count` 写成了 `messages` | 改为 `count` |
-| 原始文本 0 字 | `report_meta` 缺少 `raw_chars` | 从 context.json 补充 |
+| 原始文本 0 字 | 无可读文字，或统计关联异常 | 核对本轮上下文；只有媒体时如实说明，不补写统计或猜测内容 |
 | 省流版显示压缩指标 | 指标行放在了 summary 数组里 | 移到 report_meta |
 | validate 报错 activity 非数组 | activity 写成了对象 `{hourly:[...]}` | 改为直接数组 |
 

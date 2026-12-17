@@ -15,15 +15,28 @@ def main():
         print("用法: enrich_summary_json.py <summary.json> [context.json] [pipeline.json]", file=sys.stderr)
         sys.exit(1)
 
-    summary_path = Path(sys.argv[1]).resolve()
+    strict = "--strict-private" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--strict-private"]
+    summary_path = Path(args[0]).resolve()
     base_dir = summary_path.parent
-    context_path = Path(sys.argv[2]).resolve() if len(sys.argv) >= 3 else base_dir / "context.json"
-    pipeline_path = Path(sys.argv[3]).resolve() if len(sys.argv) >= 4 else base_dir / "pipeline.json"
+    context_path = Path(args[1]).resolve() if len(args) >= 2 else base_dir / "context.json"
+    pipeline_path = Path(args[2]).resolve() if len(args) >= 3 else base_dir / "pipeline.json"
 
-    data = json.loads(summary_path.read_text(encoding="utf-8"))
-    context = json.loads(context_path.read_text(encoding="utf-8")) if context_path.exists() else {}
+    data = json.loads(summary_path.read_bytes())
+    context_raw = context_path.read_bytes() if context_path.exists() else b"{}"
+    pipeline_raw = pipeline_path.read_bytes() if pipeline_path.exists() else b""
+    if strict:
+        from report_contract import check_private, load_object
 
-    pipeline_text = pipeline_path.read_text(encoding="utf-8") if pipeline_path.exists() else ""
+        try:
+            if len(args) != 1:
+                raise ValueError("正式流程只允许从同一运行目录读取 context.json 和 pipeline.json")
+            manifest = load_object((base_dir / "run.json").read_bytes())
+            data = check_private(data, context_raw, pipeline_raw, manifest)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            sys.exit(f"[FAIL] 无法绑定本次 prepare：{exc}")
+    context = json.loads(context_raw)
+    pipeline_text = pipeline_raw.decode("utf-8")
     start = pipeline_text.find("{")
     end = pipeline_text.rfind("}")
     pipeline = json.loads(pipeline_text[start:end + 1]) if start != -1 and end != -1 and end > start else {}
@@ -35,7 +48,7 @@ def main():
         metrics.setdefault("text_count", parse_text_count(pipeline.get("summary", "")))
     metrics.setdefault("sender_count", context.get("stats", {}).get("sender_count", 0))
 
-    if metrics:
+    if metrics and not strict:
         msg_count = metrics.get("message_count", 0)
         sender_count = metrics.get("sender_count", 0)
         text_count = metrics.get("text_count", 0)
@@ -53,6 +66,10 @@ def main():
             metrics[key] = compressed[key]
     if context.get("report_preset"):
         metrics["report_preset"] = context["report_preset"]
+    if strict:
+        metrics["delivery_profile"] = "private"
+        metrics["source_account"] = context["source_account"]
+        metrics["report_status"] = data["report_status"]
     data["report_meta"] = metrics
     # 新数据使用自适应 activity；兼容旧 context 的 activity_by_hour。
     if "activity" in compressed:
@@ -79,7 +96,7 @@ def main():
     chars_saved = metrics.get("chars_saved", 0)
     if raw_chars and compressed_chars and metrics.get("analysis_mode") != "full":
         prefix.append(f"原始文本约 {raw_chars} 字，压缩提取为 {compressed_chars} 字，减少约 {chars_saved} 字。")
-    if tokens_saved:
+    if tokens_saved and metrics.get("analysis_mode") != "full":
         prefix.append(f"按当前中文场景粗估，约减少 {tokens_saved} 个输入 tokens 消耗。")
     if prefix:
         data["summary"] = prefix + summary_items

@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT_DIR/backend/.venv/bin/python"
 OUT_BASE="$ROOT_DIR/prompts/summaries"
+# All user-facing report dates use the same timezone, also when an Agent runs from abroad.
+export TZ=Asia/Shanghai
+umask 077
 
 usage() {
   cat <<'EOF'
@@ -13,7 +16,7 @@ usage() {
 
 日期参数（选一组）：
   --today | --yesterday | --date YYYY-MM-DD
-  --start YYYY-MM-DD[ HH:MM] --end YYYY-MM-DD[ HH:MM]
+  --start YYYY-MM-DD[ HH:MM[:SS]] --end YYYY-MM-DD[ HH:MM[:SS]]
   --last 7d | --hours 24
   --day-start HH:MM（默认 04:00）
   --preset auto|daily|weekly|monthly
@@ -77,38 +80,14 @@ PY
 
     stamp="$(date +%F-%H%M%S)"
     slug="$(slugify "$chat")"
-    outdir="$OUT_BASE/${slug}-${stamp}"
-    mkdir -p "$outdir"
+    mkdir -p "$OUT_BASE"
+    outdir="$(mktemp -d "$OUT_BASE/${slug}-${stamp}-XXXXXX")"
 
     echo "[1/4] 解析日期、聊天与消息..."
-    "$PY" "$ROOT_DIR/prompts/render.py" "$chat" "${render_args[@]}" --json > "$outdir/context.json"
+    "$PY" "$ROOT_DIR/prompts/render.py" "$chat" "${render_args[@]}" --json --strict-report-source > "$outdir/context.json"
 
-    echo "[2/4] 导出统计摘要..."
-    "$PY" - "$outdir/context.json" "$outdir/pipeline.json" <<'PY'
-import json, sys
-src, dest = sys.argv[1:3]
-data = json.load(open(src, encoding="utf-8"))
-out = {
-    "group": data["wxid"],
-    "message_count": data["stats"]["total"],
-    "summary": (
-        f"共 {data['stats']['total']} 条消息, "
-        f"{data['compressed_context']['metrics'].get('text_count', 0)} 条文本, "
-        f"{data['stats']['sender_count']} 人参与"
-    ),
-    "range": data["range"],
-    "truncated": data.get("truncated", False),
-}
-json.dump(out, open(dest, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-PY
-
-    echo "[3/4] 导出 LLM JSON Prompt..."
-    "$PY" - "$outdir/context.json" "$outdir/prompt.txt" <<'PY'
-import json, sys
-src, dest = sys.argv[1:3]
-data = json.load(open(src, encoding="utf-8"))
-open(dest, "w", encoding="utf-8").write(data.get("prompt") or "")
-PY
+    echo "[2–3/4] 核对覆盖范围、绑定本次运行并导出 Agent Prompt..."
+    "$PY" "$ROOT_DIR/scripts/report_contract.py" "$outdir"
 
     echo "[4/4] 准备完成"
     cat <<EOF
@@ -123,14 +102,14 @@ EOF
     ;;
 
   render)
-    [[ $# -ge 1 ]] || { echo "缺少 summary.json 路径" >&2; exit 1; }
+    [[ $# -ge 1 && $# -le 2 ]] || { echo "用法：$0 render <summary.json> [output.png]" >&2; exit 1; }
     input_json="$1"
     [[ -f "$input_json" ]] || { echo "文件不存在：$input_json" >&2; exit 1; }
     output_png="${2:-${input_json%.json}.png}"
     enriched_json="${input_json%.json}.enriched.json"
-    "$PY" "$ROOT_DIR/scripts/enrich_summary_json.py" "$input_json" > "$enriched_json"
+    "$PY" "$ROOT_DIR/scripts/enrich_summary_json.py" "$input_json" --strict-private > "$enriched_json"
     "$PY" "$ROOT_DIR/scripts/validate_summary_json.py" "$enriched_json"
-    "$PY" "$ROOT_DIR/summary_img.py" --input "$enriched_json" --output "$output_png"
+    "$PY" "$ROOT_DIR/summary_img.py" --profile private --input "$enriched_json" --output "$output_png"
     echo "已生成：$output_png"
     echo "增强版 JSON：$enriched_json"
     ;;

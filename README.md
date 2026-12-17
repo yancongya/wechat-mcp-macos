@@ -76,8 +76,8 @@ sudo backend/.venv/bin/python init-keys.py
 默认日报口径，日界线 04:00：
 - `--today`：本逻辑日 04:00 至现在
 - `--yesterday`：上一个逻辑日 04:00 至本逻辑日 04:00
-- `--start/--end`：任意日期区间，结束日期包含整天
-- LLM 读取**压缩上下文**，不再直接吞全量原始聊天
+- `--start/--end`：仅日期时结束日期含完整逻辑日；传明确时间时使用半开区间 `[start, end)`，支持秒级截止。两群同一次日报统一用一份北京时间范围。
+- 默认分析压缩上下文；`--analysis full` 读保留的全文记录，是否读全看截断状态，成稿是否详细要单独验收。
 
 ```bash
 cd wechat-mcp-macos
@@ -88,9 +88,9 @@ backend/.venv/bin/python scripts/chat_query.py "钟子鹏" \
 
 # 一键准备：取数 + 压缩上下文 + LLM JSON Prompt
 bash scripts/chat-summary-workflow.sh prepare \
-  --chat "琅泽" --yesterday
+  --chat "<确切群名或会话 ID>" --yesterday --skip-cleanup
 
-# AI 生成 summary.json 后，一键出图
+# 用本轮 prompt 写同目录 summary.json；原样回填 report_run_id
 bash scripts/chat-summary-workflow.sh render /path/to/summary.json
 
 # 查看清理状态
@@ -119,21 +119,35 @@ bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset weekly
 bash scripts/chat-summary-workflow.sh prepare --chat "指定群" --preset daily --analysis full --skip-cleanup
 ```
 
+#### PNG 交付验收
+
+`prepare` 生成同目录 `run.json` 与分析资料；`render` 核对同一运行、会话/范围、截断、引用和实际头像。全文默认使用全局上限（当前 10,000），显式 `--max-messages` 优先；截断须在原范围重新准备，不把部分数据当完整报告。零消息或纯媒体占位由脚本生成说明，不让模型补写聊天。旧目录无本轮识别信息时重新准备。实际 PNG 仍须检查标题、布局、头像和内容。私用默认本机头像，整组头像不可用不静默放行；公开演示不能读取真实头像或聊天。只交付 PNG，内部回执、JSON 和上下文不外发。
+
 #### summary.json 字段规范
 
 ```json
 {
-  "header": { "title", "date", "stats", "hot_word" },
-  "summary": ["省流结论"],
-  "topics": [{ "title", "time", "summary", "detail", "quotes": [{ "name", "avatar_name", "avatar_username", "content" }] }],
-  "activity": [{ "label": "HH:00", "count": N }],  // 必须 24 个点
-  "top_speakers": [{ "name", "count" }],  // 字段名是 count，不是 messages
-  "keyword_tags": ["热词"],
-  "report_meta": { "is_group", "activity_granularity", "raw_chars", "compressed_chars", "chars_saved", "estimated_tokens_saved", "compression_ratio" }
+  "report_run_id": "本轮 prompt 给出的值",
+  "header": {
+    "title": "会话名 · 群报",
+    "date": "本次时间范围",
+    "stats": "采用本轮统计",
+    "hot_word": "实际讨论关键词"
+  },
+  "summary": ["基于本轮证据的简要结论"],
+  "topics": [
+    {
+      "title": "真实议题",
+      "time": "讨论时段",
+      "summary": "一句话概括",
+      "detail": "起因、关键进展及结果或未决项",
+      "quotes": []
+    }
+  ]
 }
 ```
 
-⚠️ 禁止手写 JSON，必须由 AI 分析 context.json 后生成。完整流程见 `skill/SKILL.md`。
+引文可省略；使用时填同轮消息对应的 `name`、`avatar_name`、`avatar_username`、`content`，保留真实短引文，不写近似转述。活动数据、排行及统计由增强步骤从本轮数据取得。完整流程见 [Skill 说明](skill/SKILL.md)。
 
 ## 联系人解析
 
@@ -247,7 +261,7 @@ cp -r plugin ~/.hanako/plugins/wechat-mcp
 - 自适应活动图：单日小时柱状、周报和月报用同面板的每日趋势 + 日期 × 小时热力图 + 底部羽化热度条
 - 活跃群友前十：冠亚季军卡片 + 第 4–10 名列表（头像、名字、消息数）；本人未进前十另列，私聊保留参与者面板
 - 关键词 tag
-- 省流版（自动过滤技术指标行，避免与顶部统计说明重复）
+- 开头提要与按证据展开的正文（精简的提要不能替代全文分析）
 - 日期 × 小时热力图用连续青绿色阶，月报按周划分细分隔，峰值标在右上角；格子与羽化热度条分别表示分时与整日活跃度。
 - 页脚显示公开仓库二维码、项目用途和文档入口，不包含聊天或报告地址。
 

@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -68,11 +69,26 @@ def get_db_handle():
     return WeChatDB(cfg["db_dir"], keys)
 
 
-def resolve_chat_info(db, name: str):
+def resolve_chat_info(db, name: str, strict=False):
     """Resolve a chat name or wxid to (wxid, display_name, is_group).
     Returns (wxid, name, is_group) or (None, None, None)."""
     # Try as group
     groups = db.get_groups()
+    if strict:
+        # First honor an explicit stable ID, then require a unique exact name.
+        sessions = db.get_recent_sessions(limit=500)
+        all_chats = {item["username"]: item for item in sessions}
+        all_chats.update({group["username"]: {**group, "is_group": True} for group in groups})
+        item = all_chats.get(name)
+        if item is None:
+            named = [candidate for candidate in all_chats.values() if candidate["name"] == name]
+            if len(named) > 1:
+                raise ValueError("名称匹配多个会话，请指定稳定会话 ID")
+            if not named:
+                raise ValueError("找不到准确会话；请先查询准确名称或稳定会话 ID")
+            item = named[0]
+        return item["username"], item["name"], item.get("is_group", False)
+
     for g in groups:
         if g["name"] == name or g["username"] == name:
             return g["username"], g["name"], True
@@ -667,6 +683,7 @@ def main():
     parser.add_argument("--image", action="store_true", help="同时生成图片")
     parser.add_argument("--list", action="store_true", help="列出所有已注册 prompt")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式（供调用方解析）")
+    parser.add_argument("--strict-report-source", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     threshold = ANALYSIS_THRESHOLDS[args.analysis] if args.noise_threshold is None else args.noise_threshold
     if not 0 <= threshold <= 100:
@@ -707,7 +724,10 @@ def main():
         sys.exit(1)
 
     # ── 解析 chat ——
-    wxid, display_name, is_group = resolve_chat_info(db, args.chat)
+    try:
+        wxid, display_name, is_group = resolve_chat_info(db, args.chat, strict=args.strict_report_source)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not wxid:
         print(f"❌ 未找到匹配的聊天: {args.chat}", file=sys.stderr)
         sys.exit(1)
@@ -750,8 +770,14 @@ def main():
         select_chart(date_range,args.chart)
     except ValueError as exc:
         parser.error(str(exc))
-    limit = args.max_messages or pipeline_args.get("limit", defaults.get("max_messages", 10000))
+    default_limit = defaults.get("max_messages", 10000)
+    # Individual prompt profiles must not silently cap a full report at 1,200.
+    limit = args.max_messages or (default_limit if args.analysis == "full" else pipeline_args.get("limit", default_limit))
+    if args.strict_report_source and not db._find_msg_table(wxid)[0]:
+        parser.error("无法确认会话消息表可读，不能视为零消息")
     messages, truncated = get_messages(db, wxid, display_name, date_range, limit)
+    if args.strict_report_source and truncated:
+        parser.error(f"已达到 {limit} 条读取上限，未读完整区间。请在同一时间窗提高 --max-messages。")
 
     raw_message_text = format_messages_text(messages)
     raw_message_chars = len(raw_message_text)
@@ -778,7 +804,7 @@ def main():
     # ── 变量 ──
     today = datetime.now().strftime("%Y-%m-%d")
     target_date = date_range.start.strftime("%Y-%m-%d") if date_range.mode in ("today", "yesterday", "date") else date_range.label
-    window_desc = f"{date_range.label}（{date_range.start.strftime('%Y-%m-%d %H:%M')} 至 {date_range.end.strftime('%Y-%m-%d %H:%M')}）"
+    window_desc = f"{date_range.label}（{date_range.start:%Y-%m-%d %H:%M:%S} 至 {date_range.end:%Y-%m-%d %H:%M:%S}，不含结束时刻）"
     vars_dict = {
         "GROUP_NAME": display_name,
         "CONTACT_NAME": display_name,
@@ -835,6 +861,13 @@ def main():
             "summary": result_text if mode == "rule" else None,
             "compressed_context": compressed,
         }
+        if args.strict_report_source:
+            output["source_account"] = hashlib.sha256(os.fsencode(Path(db.db_dir).resolve())).hexdigest()
+            output["report_source"] = [
+                {"id": i, "name": m["sender"], "username": m["sender_username"],
+                 "timestamp": m["timestamp"], "text": redact_context(m["text"]), "type": m["type"]}
+                for i, m in enumerate(messages, 1)
+            ]
         print(json.dumps(output, ensure_ascii=False, indent=2))
     else:
         print(result_text)
